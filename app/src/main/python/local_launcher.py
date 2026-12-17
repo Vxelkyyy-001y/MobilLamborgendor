@@ -24,6 +24,7 @@ MINECRAFT_PORT = 6464
 STATUS_BRIDGE_PORT = 8767
 FOLLOW_COMMAND_SEPARATOR = "__VOXELLIVE_FOLLOW_BREAK_311__"
 _CURRENT_GIFT_AMOUNT = contextvars.ContextVar("voxellive_current_gift_amount", default="1")
+_CURRENT_FOLLOW_PLAYER_NAME = contextvars.ContextVar("voxellive_current_follow_player_name", default="")
 _AMOUNT_KEYS = ("repeat_count", "repeatCount", "gift_count", "giftCount", "quantity", "amount", "count", "repeat")
 _NESTED_EVENT_KEYS = ("gift", "gift_info", "data", "event", "payload", "common", "msg")
 
@@ -164,6 +165,141 @@ def _patch_amount_expander(server):
     return patched
 
 
+def _clean_follow_player_name(value):
+    """Return a single-line TikTok login name suitable for a command placeholder."""
+    if value is None or isinstance(value, (dict, list, tuple, set)):
+        return ""
+    try:
+        username = str(value).strip().lstrip("@")
+    except Exception:
+        return ""
+    # TikTok unique_id values are login names. Reject control characters and
+    # unreasonable values rather than injecting a second command line.
+    username = "".join(char for char in username if char.isprintable())
+    username = username.replace("\r", "").replace("\n", "").strip()
+    if not username or len(username) > 64:
+        return ""
+    return username
+
+
+def _extract_follow_player_name(args, kwargs):
+    """Extract TikTok's unique_id/username from FollowEvent-like objects."""
+    username_keys = ("unique_id", "uniqueId", "username", "user_name", "userName")
+    nested_keys = ("user", "viewer", "author", "sender", "from_user", "fromUser")
+    seen = set()
+
+    def read_field(value, key):
+        if isinstance(value, dict):
+            return value.get(key)
+        try:
+            return getattr(value, key)
+        except Exception:
+            return None
+
+    def visit(value, depth=0):
+        if value is None or depth > 5:
+            return ""
+        if isinstance(value, (str, bytes, int, float, bool)):
+            return ""
+        if isinstance(value, (list, tuple)):
+            for child in value:
+                name = visit(child, depth + 1)
+                if name:
+                    return name
+            return ""
+        identity = id(value)
+        if identity in seen:
+            return ""
+        seen.add(identity)
+
+        # Check the nested user first: FollowEvent.user.unique_id is the
+        # canonical TikTok username, whereas nickname is only a display name.
+        for key in nested_keys:
+            nested = read_field(value, key)
+            name = visit(nested, depth + 1)
+            if name:
+                return name
+
+        for key in username_keys:
+            candidate = _clean_follow_player_name(read_field(value, key))
+            if candidate:
+                return candidate
+
+        if isinstance(value, dict):
+            children = value.values()
+        else:
+            try:
+                children = vars(value).values()
+            except Exception:
+                children = ()
+        for child in children:
+            if isinstance(child, (dict, list, tuple)) or hasattr(child, "__dict__"):
+                name = visit(child, depth + 1)
+                if name:
+                    return name
+        return ""
+
+    # Keyword event arguments are often more descriptive than positional ones.
+    return visit(kwargs) or visit(args)
+
+
+def _replace_follow_placeholder_in_args(args, kwargs):
+    """Expand PlayerName only while a Follow event is being processed."""
+    player_name = _CURRENT_FOLLOW_PLAYER_NAME.get()
+    if not player_name:
+        return args, kwargs
+
+    def replace(value):
+        if isinstance(value, str) and "PlayerName" in value:
+            return value.replace("PlayerName", player_name)
+        return value
+
+    return tuple(replace(value) for value in args), {
+        key: replace(value) for key, value in kwargs.items()
+    }
+
+
+def _patch_follow_player_name(server):
+    """Carry the follower username to the Minecraft command sender."""
+    original = getattr(server, "process_tiktok_follow", None)
+    if not callable(original) or getattr(original, "_voxellive_follow_player_name_patched", False):
+        return False
+
+    if inspect.iscoroutinefunction(original):
+        @wraps(original)
+        async def follow_wrapper(*args, **kwargs):
+            player_name = _extract_follow_player_name(args, kwargs)
+            token = _CURRENT_FOLLOW_PLAYER_NAME.set(player_name)
+            try:
+                return await original(*args, **kwargs)
+            finally:
+                _CURRENT_FOLLOW_PLAYER_NAME.reset(token)
+    else:
+        @wraps(original)
+        def follow_wrapper(*args, **kwargs):
+            player_name = _extract_follow_player_name(args, kwargs)
+            token = _CURRENT_FOLLOW_PLAYER_NAME.set(player_name)
+            try:
+                result = original(*args, **kwargs)
+            except BaseException:
+                _CURRENT_FOLLOW_PLAYER_NAME.reset(token)
+                raise
+            _CURRENT_FOLLOW_PLAYER_NAME.reset(token)
+            if inspect.isawaitable(result):
+                async def await_follow_with_player_name():
+                    async_token = _CURRENT_FOLLOW_PLAYER_NAME.set(player_name)
+                    try:
+                        return await result
+                    finally:
+                        _CURRENT_FOLLOW_PLAYER_NAME.reset(async_token)
+                return await_follow_with_player_name()
+            return result
+
+    follow_wrapper._voxellive_follow_player_name_patched = True
+    server.process_tiktok_follow = follow_wrapper
+    return True
+
+
 def _find_encoded_command(args, kwargs):
     for key, value in kwargs.items():
         if isinstance(value, str) and FOLLOW_COMMAND_SEPARATOR in value:
@@ -197,6 +333,7 @@ def _patch_multiline_sender(server, function_name):
     if inspect.iscoroutinefunction(original):
         @wraps(original)
         async def sender_wrapper(*args, **kwargs):
+            args, kwargs = _replace_follow_placeholder_in_args(args, kwargs)
             location = _find_encoded_command(args, kwargs)
             if location is None:
                 return await original(*args, **kwargs)
@@ -213,6 +350,7 @@ def _patch_multiline_sender(server, function_name):
     else:
         @wraps(original)
         def sender_wrapper(*args, **kwargs):
+            args, kwargs = _replace_follow_placeholder_in_args(args, kwargs)
             location = _find_encoded_command(args, kwargs)
             if location is None:
                 return original(*args, **kwargs)
@@ -273,10 +411,15 @@ def _patch_follow_multiline(server):
 
 def _patch_runtime_features(server):
     amount_ok = _patch_amount_expander(server)
+    follow_name_ok = _patch_follow_player_name(server)
     follow_ok = _patch_follow_multiline(server)
     print(
-        "VoxelLive feature extensions: AmountGift=%s, multiline Follow=%s"
-        % ("ready" if amount_ok else "helper not found", "ready" if follow_ok else "sender not found")
+        "VoxelLive feature extensions: AmountGift=%s, Follow PlayerName=%s, multiline Follow=%s"
+        % (
+            "ready" if amount_ok else "helper not found",
+            "ready" if follow_name_ok else "handler not found",
+            "ready" if follow_ok else "sender not found",
+        )
     )
 
 
